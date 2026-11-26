@@ -496,6 +496,42 @@ class CampaignStore:
             guest = self._data["guests"].get(guest_id)
             return bool(guest and guest.get("direct") is True)
 
+    def export_zone_character(self, guest_id, credential, character_id):
+        """Read the last durable save after the source zone releases the character."""
+        with self._writer, self._mutex:
+            self._require_open()
+            self._authenticate(guest_id, credential)
+            row = self._data["characters"].get(character_id)
+            if not row or row["guest_id"] != guest_id or row["state"].get(DELETED):
+                raise CharacterError("The character does not belong to this guest.")
+            self._expire_leases(self._clock())
+            if any(lease.character_id == character_id for lease in self._lease_by_id.values()):
+                raise LeaseError("The source still owns an active or reserved character.")
+            return copy.deepcopy(self._data["guests"][guest_id]), copy.deepcopy(row)
+
+    def import_zone_character(self, guest_id, character_id, guest, character, *, prepare):
+        """Publish a trusted same-server character snapshot in a second zone."""
+        with self._writer, self._mutex:
+            self._require_open()
+            self._expire_leases(self._clock())
+            if any(lease.character_id == character_id for lease in self._lease_by_id.values()):
+                raise LeaseError("The destination already owns a live character.")
+            prior_guest = self._data["guests"].get(guest_id)
+            prior_char = self._data["characters"].get(character_id)
+            if (not _is_uuid(guest_id) or not _is_uuid(character_id)
+                    or guest.get("direct") is not True or character.get("guest_id") != guest_id
+                    or character.get("state", {}).get(DELETED)
+                    or prior_guest and prior_guest.get("credential_sha256") != guest["credential_sha256"]
+                    or prior_char and prior_char["guest_id"] != guest_id):
+                raise AuthenticationError("The destination character has a different owner.")
+            prepare()
+            if prior_guest == guest and prior_char == character:
+                return self._data["revision"]
+            candidate = copy.deepcopy(self._data)
+            candidate["guests"][guest_id] = copy.deepcopy(guest)
+            candidate["characters"][character_id] = copy.deepcopy(character)
+            return self._commit(candidate)
+
     def issue_invitation(self, guest_name, character_name):
         """Create a guest and a starter character in the same save revision."""
         with self._writer, self._mutex:

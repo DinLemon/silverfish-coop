@@ -290,6 +290,7 @@ class Host:
         self.guest_pawn = None
         self.last_game = {}
         self.stopping = False
+        self.sandbox_zone = None
         self.next_crate_placement = 0.0
         self.crate_placement_error = None
         self.last_seen = 0.0
@@ -2166,6 +2167,10 @@ class Host:
                             self.zone_epoch, member["pawn"], request["sprinting"], time.monotonic() + 1.5,
                         )
             reply = self.snapshot_for_guest(guest_id, role)
+            if self.sandbox_zone and not self.transitioning and time.monotonic() - self.last_seen < 2:
+                destination = self.last_game.get("sandbox_exits", {}).get(character)
+                if destination and destination != self.sandbox_zone:
+                    reply["sandbox_destination"] = destination
             if (request.get(native_guest_clock.WORLD_START) is True and reply.get("travel_in_progress") is False
                     and (start := self.guest_world_start_frame(request.get("zone_epoch"))) is not None):
                 reply[native_guest_clock.WORLD_START] = start
@@ -4763,7 +4768,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                     embedded_port: int | None = None, runtime_listener: bool = False,
                     resident_engine: EmbeddedEngine | None = None, direct_password: str | None = None,
                     stock_creator: bool = False, resume_existing: bool = False,
-                    steam_session=None, steam_access: str | None = None, friendly_fire: bool = False) -> None:
+                    steam_session=None, steam_access: str | None = None, friendly_fire: bool = False,
+                    sandbox=None) -> None:
     configure_friendly_fire = native_events and staged_script(work, "native_death.lua", "native-friendly-fire-rule")
     if friendly_fire and not configure_friendly_fire:
         raise ValueError("Friendly fire requires the current native co-op damage hooks")
@@ -4908,7 +4914,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         try:
             control.status(active=True, role="host", state="starting")
             identity = (direct_ip.resident_host_identity(work, directory, campaign["guest_count"])
-                        if resident_engine is not None and direct_password is not None else _identity(directory / "save"))
+                        if (resident_engine is not None or sandbox is not None) and direct_password is not None
+                        else _identity(directory / "save"))
             internal_port = embedded_port if embedded_port is not None else spare_udp_port()
             game_options = dict(native_events=native_events, native_guest=native_guest, native_zones=native_zones,
                                 native_zone_walls=native_zone_walls, native_fixtures=fixtures, expanded_zones=expanded_zones,
@@ -4924,7 +4931,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             else:
                 bridge_directory = directory / "run" / "game-bridge" / uuid.uuid4().hex
                 process = launch(work, profile, bridge_directory, headless, internal_port,
-                                 runtime_listener=runtime_listener, **game_options)
+                                 runtime_listener=runtime_listener, sandbox_zone=sandbox is not None, **game_options)
                 bridge = Bridge(bridge_directory, process)
             ready = await bridge.wait_for(lambda state: state["state"] == "ready")
             if save_scope:
@@ -5094,6 +5101,10 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             enrollment = (None if direct_password is None else direct_ip.Enrollment(
                 store, identity, game_build, PROTOCOL, controller.guest_features(), direct_password,
                 steam_profile=steam_session.transport.peer_profile if steam_session else None))
+            if sandbox is not None:
+                router, zone = sandbox
+                controller.sandbox_zone = zone
+                router.attach(zone, controller)
 
             async def admit_guest(request):
                 if request.get("catalog") is not True:
@@ -5101,14 +5112,23 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 guest = request["guest_id"]
                 if store.is_direct_guest(guest) and (enrollment is None or not enrollment.authorized(guest)):
                     return {"accepted": False, "reason": "direct_enrollment_required"}
+                if sandbox is not None:
+                    return await router.admit(zone, request, controller.admit)
                 return controller.admit(request)
+
+            async def enroll_guest(request, peer):
+                if sandbox is not None and request.get("direct") == "sandbox-transfer":
+                    return await router.transfer(zone, request)
+                return await enrollment(request, peer)
 
             transport = await link.start_host(bind, port, "127.0.0.1", internal_port, identity,
                                               admit_guest, on_disconnect=controller.disconnected,
                                               on_request=controller.guest_request, max_game_guests=max_guests,
-                                              **({"enroll": enrollment} if enrollment is not None else {}))
+                                              **({"enroll": enroll_guest} if enrollment is not None else {}))
             controller.port = transport.address[1]
             control.event("listening", address=bind, port=controller.port)
+            if sandbox is not None:
+                print(f"{zone} ready on UDP {controller.port}", flush=True)
             async with contextlib.AsyncExitStack() as scope:
                 pause_exit = (native_session_exit.PauseExit(bridge, control, "host", engine=process)
                               if embedded and controller.native_zones and bridge.local_bridge is not None
@@ -5125,6 +5145,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             control.event("host_stopping", outcome=result, error_type=type(error).__name__, reason=reason or stop_reason)
             raise
         finally:
+            if sandbox is not None:
+                sandbox[0].detach(sandbox[1])
             try:
                 try:
                     if controller:
@@ -5269,6 +5291,10 @@ class Client:
         self.invite = invite
         self.bridge = bridge
         self.allowed_maps = allowed_maps
+        self.sandbox = False
+        self.sandbox_destination = None
+        self.sandbox_exit = None
+        self.sandbox_retry_after = 0.0
         self.endpoint = f"127.0.0.1:{transport.address[1]}"
         self.auto_delay = auto_delay
         self.next_retry = 0.0
@@ -5617,6 +5643,16 @@ class Client:
         with contextlib.suppress(OSError):
             self.control.event("guest_left", revision=receipt["revision"], retirement_confirmed=confirmed)
         return {"revision": receipt["revision"], "retirement_confirmed": confirmed}
+
+    async def travel_sandbox(self, destination, operation_id=None):
+        from .sandbox import ZONES
+
+        if type(destination) is not str or destination not in ZONES or ZONES[destination] == self.last_game.get("map"):
+            raise ValueError("Choose the other sandbox zone.")
+        result = await self.leave_session(operation_id)
+        self.sandbox_destination = destination
+        result["destination"] = destination
+        return result
 
     async def gameplay_action(self, action: str, operation_id: str, target: str | None,
                               retained: dict | None = None, *, merchant: str | None = None) -> dict:
@@ -6445,6 +6481,8 @@ class Client:
                         self.control.event("zone_rejoin_requested", zone_epoch=epoch)
                     self.zone_epoch = epoch
                     self.expected_zone = reply["zone"]
+                    if self.sandbox:
+                        self.sandbox_exit = reply.get("sandbox_destination")
                     self.zone_fade_from = reply.get("zone_fade_from")
                     await self.sync_zone_loading(reply.get("loading_zone"))
                     # Send the latest edges after handoff without waiting for
@@ -6895,6 +6933,8 @@ class Client:
                 elif action in ("interact", "buy", "keep", *GUEST_NATIVE_ACTIONS):
                     result = await self.gameplay_action(action, request.get("operation_id") or path.stem,
                                                         request.get("target"), request.get("retained"))
+                elif action == "sandbox-travel" and self.sandbox:
+                    result = await self.travel_sandbox(request.get("target"), request.get("operation_id") or path.stem)
                 elif action == "leave-session":
                     if not self.invite.get("native_zones"):
                         raise ValueError("Open a native co-op guest session to save and leave")
@@ -7175,6 +7215,14 @@ class Client:
                 await self.cancel_gameplay_snapshot()
             if self.stopping:
                 break
+            if self.sandbox_exit and time.monotonic() >= self.sandbox_retry_after:
+                try:
+                    await self.travel_sandbox(self.sandbox_exit)
+                except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+                    self.sandbox_retry_after = time.monotonic() + 3
+                    self.control.event("sandbox_exit_deferred", reason=str(error))
+                if self.stopping:
+                    break
             repair_needed = (not self.transport.connected or self.needs_travel
                              or self.last_game.get("state") in {"disconnected", "ready"})
             if (not self.stopping and not self.suspended and repair_needed
@@ -7425,7 +7473,8 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                     character_id: str | None = None, *, native_zones: bool = False,
                     native_zone_walls: bool = False, guest_reload_input: bool = False,
                     guest_inventory_view: bool = False, guest_primary_input: bool = False,
-                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None) -> None:
+                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None,
+                    sandbox: bool = False) -> str | None:
     if resident_engine is not None and (embedded_engine or resident_engine.internal_port is not None
                                         or resident_engine.session_directory != directory):
         raise ValueError("The resident title does not own this guest profile")
@@ -7471,6 +7520,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                 maps |= EXPANDED_MAPS
             client = Client(control, transport, invite, bridge, allowed_maps=maps,
                             guest_primary_input=game_options["guest_primary_input"], guest_clock=game_options["guest_clock"])
+            client.sandbox = sandbox
             await bridge.wait_for(lambda state: state["state"] == "ready")
             await client.connect(queue=True)
             try:
@@ -7509,3 +7559,4 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
             finally:
                 control.status(active=False, role="client", state=result, character_id=invite["character_id"],
                                stop_reason=reason)
+        return client.sandbox_destination if sandbox else None
