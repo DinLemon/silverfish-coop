@@ -470,7 +470,7 @@ def game_environment(work: Path, headless: bool, port: int | None = None, *,
            host_dig_live: bool = False, host_dig_live_fixture: bool = False, title_fixture: bool = False,
            embedded_engine: bool = False, inspect_title_profile: bool = False, pause_fixture: bool = False,
            embedded_startup: str | None = None, resident_title: bool = False,
-           resident_direct_join: bool = False, unified_title: bool = False,
+           resident_direct_join: bool = False, unified_title: bool = False, sandbox_zone: bool = False,
            base_env=None) -> dict[str, str]:
     """Derive the same validated native options for launched and embedded sessions."""
     env = dict(os.environ if base_env is None else base_env)
@@ -482,6 +482,7 @@ def game_environment(work: Path, headless: bool, port: int | None = None, *,
     env.pop("SILVERFISH_COOP_NATIVE_GUEST_MRE", None)
     env.pop("SILVERFISH_COOP_NATIVE_ZONE", None)
     env.pop("SILVERFISH_COOP_NATIVE_ZONE_WALLS", None)
+    env.pop("SILVERFISH_COOP_SANDBOX_ZONE", None)
     env.pop("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES", None)
     env.pop("SILVERFISH_COOP_NATIVE_TRANSPORT", None)
     env.pop("SILVERFISH_COOP_NATIVE_FIXTURES", None)
@@ -615,6 +616,10 @@ def game_environment(work: Path, headless: bool, port: int | None = None, *,
         env["SILVERFISH_COOP_NATIVE_CQC_LOOT"] = "1"
     if native_zone_walls:
         env["SILVERFISH_COOP_NATIVE_ZONE_WALLS"] = "1"
+    if sandbox_zone:
+        if not (host_role and native_zone_walls and expanded_zones):
+            raise ValueError("Sandbox exits require an authored zone host.")
+        env["SILVERFISH_COOP_SANDBOX_ZONE"] = "1"
     if expanded_zones:
         env["SILVERFISH_COOP_NATIVE_EXPANDED_ZONES"] = "1"
     if guest_reload_input:
@@ -1701,6 +1706,8 @@ class Bridge:
                         "state": fields[1], "host_open": fields[2] == "1", "slot": fields[3],
                         "outcome": fields[4], "remaining_uu": _finite(fields[5]), "failure": fields[6],
                     }
+                elif fields[0] == "sandbox-exit" and len(fields) == 3:
+                    data.setdefault("sandbox_exits", {})[fields[1]] = fields[2]
                 elif fields[0] == "native-zone-regroup" and len(fields) == 8:
                     area, exit_actor, display, pawn, role, name, meters = fields[1:]
                     distance = _finite(meters)

@@ -226,7 +226,8 @@ class Connection:
 
 
 async def connect(profile: Path, host: str, port: int, password: str, game_build: str, protocol: int, *,
-                  verified_fingerprint: str | None = None, require_trust: bool = False) -> Connection:
+                  verified_fingerprint: str | None = None, require_trust: bool = False,
+                  sandbox: bool = False) -> Connection:
     """Discover the host, then enroll over a second TLS connection pinned to that certificate."""
     if type(host) is not str or "%" in host or type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Enter a numeric host address and a UDP port from 1 to 65535")
@@ -274,7 +275,8 @@ async def connect(profile: Path, host: str, port: int, password: str, game_build
                 raise Refused("direct_identity_verification_failed")
             remember_host()
         raise Refused("direct_password_required")
-    participant = _record(root / f"guest-{pin}-{uuid.UUID(campaign).hex}.json", {
+    scope = "sandbox" if sandbox else uuid.UUID(campaign).hex
+    participant = _record(root / f"guest-{pin}-{scope}.json", {
         "schema": 1, "guest_id": str(uuid.uuid4()), "credential": secrets.token_urlsafe(32),
     })
     if (type(participant) is not dict or participant.keys() != {"schema", "guest_id", "credential"}

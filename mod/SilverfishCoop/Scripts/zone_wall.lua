@@ -222,24 +222,41 @@ function wall.placed_actor(world, class, name)
     if in_world(actor, world) and actor:GetFullName() == class .. " " .. path then return actor end
 end
 
+local function distance_to_shape_squared(record, location)
+    local center = record.center
+    local x, y, z = location.X - center.X, location.Y - center.Y, location.Z - center.Z
+    local squared = 0
+    for index, length in ipairs(record.extent) do
+        local axis = record.axes[index]
+        local outside = math.max(0, math.abs(x * axis.X + y * axis.Y + z * axis.Z) - length)
+        squared = squared + outside ^ 2
+    end
+    return squared
+end
+
 local function nearby_exit(location, range, managed)
     local name, nearest = nil, range ^ 2
     for key, record in pairs(records) do
         if not managed or record.managed then
-            local center = record.center
-            local x, y, z = location.X - center.X, location.Y - center.Y, location.Z - center.Z
-            local squared = 0
-            for index, length in ipairs(record.extent) do
-                local axis = record.axes[index]
-                local outside = math.max(0, math.abs(x * axis.X + y * axis.Y + z * axis.Z) - length)
-                squared = squared + outside ^ 2
-            end
+            local squared = distance_to_shape_squared(record, location)
             if squared < nearest or (squared == nearest and name and key < name) then
                 name, nearest = key, squared
             end
         end
     end
     return name, nearest
+end
+
+function wall.sandbox_touching_exit(pawn, world, actor)
+    local record = records[actor]
+    local shape = capsule(pawn)
+    if not record or record.tag ~= "Obsv_Etr" or not same(record.world, world)
+        or not in_world(record.fixture, world) or not shape or not same(record.original, record.fixture.Box) then
+        return false
+    end
+    local radius = shape:GetScaledCapsuleRadius()
+    return finite(radius) and radius >= 10 and radius <= 100
+        and distance_to_shape_squared(record, pawn:K2_GetActorLocation()) <= (radius + 30)^2
 end
 
 local function close_approach()

@@ -8,6 +8,12 @@ local embedded = os.getenv("SILVERFISH_COOP_EMBEDDED_ENGINE") == "1"
 local expanded = os.getenv("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES") == "1"
 local fixture_mode = os.getenv("SILVERFISH_COOP_NATIVE_FIXTURES") == "1"
 local headless = os.getenv("SILVERFISH_COOP_HEADLESS") == "1"
+local sandbox = os.getenv("SILVERFISH_COOP_SANDBOX_ZONE") == "1"
+local sandbox_guest = sandbox and require("guest_save") or nil
+local sandbox_exits = {
+    ["/Game/Classes/Maps/Maps_OverWorld/Observitory_P"] = { "Level_Exit_BP_C_1", "crossroads" },
+    ["/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"] = { "Level_Exit_BP_C_2", "observatory" },
+}
 local expanded_fixtures = expanded and fixture_mode and require("authored_wall_routes") or {}
 local nexus_portals = {
     Level_Exit_BP_C_178 = "Lantern_Portal_BP_C_1",
@@ -1108,6 +1114,17 @@ function zone.rows(state, phase, status_row)
     local rows = wall.rows(status_row)
     rows[#rows + 1] = status_row("native-zone", status, decision, requests, guest_denied, too_far, failure)
     rows[#rows + 1] = status_row("native-door", door_decision, door_denied, door_requests, door_detail)
+    local exit = sandbox_guest and phase == "hosting" and sandbox_exits[state.map]
+    if exit then
+        for _, detail in ipairs(state.pawns) do
+            if detail.kind == "guest" then
+                local pawn, _, character = sandbox_guest.status_context(state, phase, detail, true)
+                if pawn and wall.sandbox_touching_exit(pawn, state.world, exit[1]) then
+                    rows[#rows + 1] = status_row("sandbox-exit", character, exit[2])
+                end
+            end
+        end
+    end
     if keypad_proof and keypad_proof.map == state.map and phase == "hosting" then
         local proof = keypad_proof
         rows[#rows + 1] = status_row("native-cistern-keypad", proof.map, proof.pawn, proof.target,
